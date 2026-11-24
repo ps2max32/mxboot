@@ -471,9 +471,9 @@ static int remove_update(void) {
 #define MCSERV_SID 0x80000400u
 static int format(void) {
   /* sent and answered by SIF DMA: core (an MXOS program's statics are VM) */
-  static struct mx_sif_client mc MX_CORE_DATA;
-  static s32 desc[12] __attribute__((aligned(64))) MX_CORE_DATA; /* mcDescParam_t */
-  static s32 res[4] __attribute__((aligned(64))) MX_CORE_DATA;
+  static struct mx_sif_client mc MX_IRQ_DATA;
+  static s32 desc[12] __attribute__((aligned(64))) MX_IRQ_DATA; /* mcDescParam_t */
+  static s32 res[4] __attribute__((aligned(64))) MX_IRQ_DATA;
   volatile s32 *r = MX_UNCACHED(res);
   if (mx_sif_bind_tries(&mc, MCSERV_SID, 100) < 0 || !mc.server) {
     mx_printf("mxboot-install: no MCSERV on the IOP\n");
@@ -535,7 +535,7 @@ static int usage(void) {
    its own files); where the IOP has none (the kernel's PCSX2 build, which
    keeps PCSX2's IOP), the ROM's. */
 static void mc_drivers(void) {
-  static struct mx_sif_client mc MX_CORE_DATA;
+  static struct mx_sif_client mc MX_IRQ_DATA;
   if (mx_sif_bind_tries(&mc, 0x80000400u /* MCSERV */, 2) == 0 && mc.server)
     return;
   int a = mx_iop_load_module("rom0:SIO2MAN"), b = mx_iop_load_module("rom0:MCMAN");
