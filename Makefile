@@ -11,6 +11,7 @@
 #                     SECRMAN.IMG         the IOPRP image with the open SECRMAN
 #                                         (iop/secrman, clang and lld)
 #   make programs   all of it but MXBOOT.XLF (no keys needed)
+#   make test       MXBTEST.ELF, a phase 2 to try from the one-shot
 #   make clean
 #
 # MXBOOT.XLF needs the KELF keys: PS2KEYS=<file> (default: PS2KEYS.dat in the
@@ -68,6 +69,18 @@ $(OUT)/obj/phase/%.o: %.S Makefile
 	$(CC) $(PHASE_CFLAGS) -c $< -o $@
 $(OUT)/mxboot-full.elf: $(OUT)/obj/phase/common/start.o $(OUT)/obj/phase/boot/mxboot.o common/boot.ld
 	$(PHASE_LINK) $(BOOT_LDFLAGS) -Map $(@:.elf=.map) -o $@ $(filter %.o,$^)
+# a phase 2 to try from the one-shot: lower than the installed one that starts
+# it, below the kernel (0x1F00000); it shows green for a second
+TEST_LDFLAGS = --defsym=__mx_base=0x1E00000 --defsym=__mx_top=0x1E40000 \
+               --defsym=__mx_stack_size=0x4000
+$(OUT)/obj/phase-test/mxboot.o: boot/mxboot.c common/rom.h Makefile
+	@mkdir -p $(dir $@)
+	$(CC) $(PHASE_CFLAGS) -DTEST -c $< -o $@
+$(OUT)/mxboot-test-full.elf: $(OUT)/obj/phase/common/start.o $(OUT)/obj/phase-test/mxboot.o common/boot.ld
+	$(PHASE_LINK) $(TEST_LDFLAGS) -o $@ $(filter %.o,$^)
+$(OUT)/MXBTEST.ELF: $(OUT)/mxboot-test-full.elf
+	$(LLVM)/llvm-objcopy --strip-sections $< $@
+test: $(OUT)/MXBTEST.ELF
 $(OUT)/mxboot-kelf-full.elf: $(OUT)/obj/phase/common/start.o $(OUT)/obj/phase/kelf/kelf.o common/boot.ld
 	$(PHASE_LINK) $(KELF_LDFLAGS) -Map $(@:.elf=.map) -o $@ $(filter %.o,$^)
 # the ROM loads it by its program header: no section headers
@@ -139,4 +152,4 @@ clean:
 
 # not intermediate: a deleted one is made again
 .SECONDARY: $(OUT)/iop/secrman.irx
-.PHONY: all programs clean
+.PHONY: all programs test clean

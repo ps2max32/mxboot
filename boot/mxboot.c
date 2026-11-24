@@ -354,6 +354,10 @@ int main(int argc, char **argv) {
   /* the ROM's FILEIO: remove goes on into mkdir without this */
   patch_fileio();
   boot_certify();
+#ifdef TEST
+  screen(0x00ff00); /* green for a second: this phase 2 runs, not the installed one */
+  sleep_ms(1000);
+#endif
 
   int any_cfg = 0;
   for (int s = 0; s < 2; s++)

@@ -416,7 +416,7 @@ out:
 
 /* the screen in a colour (BGCOLOR: 0xBBGGRR; GS: reset, SetGsCrt, both read circuits off: BGCOLOR), PAL
    on a European console (ROMVER's region letter E), else NTSC */
-static void fail(u32 colour) {
+static void screen(u32 colour) {
   static char rv[16] ALIGNED;
   int pal = 0, fd = fio.server ? fio_open("rom0:ROMVER") : -1;
   if (fd >= 0) {
@@ -427,6 +427,9 @@ static void fail(u32 colour) {
   set_gs_crt(1, pal ? 3 : 2, 1);
   R64(0x12000000) = (1u << 7) | (1u << 5) | (1u << 2); /* PMODE: SLBG, MMOD, CRTMD 1 */
   R64(0x120000E0) = colour; /* BGCOLOR */
+}
+static void fail(u32 colour) {
+  screen(colour);
   for (;;)
     sleep_thread();
 }
