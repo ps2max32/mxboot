@@ -1,4 +1,4 @@
-# mxboot's phase 1: the entry. As maxsdk's crt0.S without its runtime: clear
+# The entry of both phases. As maxsdk's crt0.S without its runtime: clear
 # the BSS, SetupThread (the kernel fills `args` with argc and argv, as ExecPS2
 # passed them), then main(argc, argv).
 
@@ -18,6 +18,11 @@ __start:
 	b 1b
 	addiu $2, $2, 16
 2:
+	# FlushCache(0): the cleared BSS's dirty lines, or they are written back
+	# later over the SIF packets there (written uncached)
+	move $4, $0
+	li $3, 100
+	syscall
 	# SetupThread(gp, stack, stack_size, args, root): returns the stack pointer
 	la $4, _gp
 	la $5, __stack
@@ -28,6 +33,9 @@ __start:
 	li $3, 0x3c
 	syscall
 	move $29, $2
+	# not every way to be started has interrupts on (EIE)
+	sync.p
+	ei
 	la $2, args
 	lw $4, 0($2)        # argc
 	jal main

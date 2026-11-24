@@ -16,85 +16,256 @@
    reset and the ROM's memory card drivers. If no ELF can be started the
    screen shows a colour (see fail()) and the PS2 stays there.
 
-   Linked high (MXBOOT_BASE, Makefile), so it loads ELFs anywhere in 0x82000
+   Linked high (Makefile), so it loads ELFs anywhere in 0x82000
    up to its own start: mxlink (0x88000), programs at 0x100000.
 
-   Run as a plain ELF (from mxlink, for tests) it takes the card from
-   argv[1] ("mc0:" or "mc1:") and only checks the ELF, unless argv[2] is
-   "exec" (see test below); as the system update it takes the card from
-   argv[0], else it tries mc0 then mc1. */
+   Freestanding (common/rom.h): only the BIOS and the ROM's modules. The card it
+   was started from (argv[0]) comes first, else mc0, then mc1. A build with
+   DEBUG=1 says what it does on the EE's serial port (PCSX2's console). */
 
-#include <mx/mx.h>
-#include <mx/bios.h>
-#include <mx/cpu.h>
-#include <mx/iop.h>
-#include <mx/sif.h>
-#include <mx/string.h>
-#include <mx/thread.h>
-#include <mx/video.h>
-#include <mx/hw/regs.h>
+#define ROM_FULL
+#include "../common/rom.h"
 
-#define CFG_DIR "MXBOOT/"
-#define CFG_ONCE CFG_DIR "BOOTONCE.CFG"
-#define CFG_BOOT CFG_DIR "BOOT.CFG"
+#ifdef DEBUG
+static void say(const char *s) {
+  for (; *s; s++)
+    *(volatile u8 *)0x1000F180 = (u8)*s; /* SIO_TXFIFO */
+}
+#else
+#define say(s) ((void)0)
+#endif
 
-#define LOAD_LOW 0x00082000u
-extern char __text_start[]; /* our own start: the ELF must end below it */
+#define CFG_ONCE "MXBOOT/BOOTONCE.CFG"
+#define CFG_BOOT "MXBOOT/BOOT.CFG"
 
-/* The screen colours (BGCOLOR: 0xBBGGRR) of fail() */
+/* The screen colours of fail() */
 #define FAIL_NO_CARD 0x0000ffu /* red: no card could be read */
 #define FAIL_NO_CFG 0x00ffffu  /* yellow: no MXBOOT/BOOT.CFG on it */
 #define FAIL_NO_ELF 0xff00ffu  /* magenta: its ELF is missing or not one we load */
 
-/* Started with a card in argv[1] (a test from a loader): end with a status
-   instead of staying, and with no "exec" in argv[2] check the ELF but do
-   not load it: it would go over the loader that runs this (mxlink at
-   0x88000). "exec" only from one that is not where the ELF goes
-   (mxkernel-high). */
-static int test, test_exec;
+/* ---- RPC ------------------------------------------------------------------- */
 
-static void fail(u32 colour, const char *why) {
-  mx_printf("mxboot: %s\n", why);
-  if (test)
-    mx_exit(colour == FAIL_NO_CARD ? 2 : colour == FAIL_NO_CFG ? 3 : 4);
-  if (mx_video_set(mx_video_default()) == 0) {
-    /* both read circuits off: OUT1 is BGCOLOR (SLBG 1, MMOD 1, ALP 0);
-       CRTMD 1 as the manual says */
-    MX_R64(MX_GS_PMODE) = (1u << 7) | (1u << 5) | (1u << 2);
-    MX_R64(MX_GS_BGCOLOR) = colour;
+#define SID_FILEIO 0x80000001u
+#define SID_HEAP 0x80000003u
+#define SID_LOADFILE 0x80000006u
+#define SID_CDVD_SCMD 0x80000593u
+
+static int bind(struct client *c, u32 sid, u32 ms) {
+  c->server = 0;
+  for (u32 t0 = ticks;;) {
+    rpc_send(c, CMD_RPC_BIND, sid, 0, 0, 0, 0);
+    if (c->done && c->server)
+      return 0;
+    if (sif_dead || ticks - t0 > TICKS_MS(ms))
+      return -1;
+    sleep_ms(10); /* bind after bind keeps the IOP from starting its servers */
   }
-  for (;;)
-    mx_bios_sleep_thread();
 }
 
-/* ---- the card ------------------------------------------------------------ */
+static s32 call(struct client *c, u32 fno, void *buf, u32 ssize) {
+  rpc_send(c, CMD_RPC_CALL, fno, buf, ssize, res, 16);
+  return c->done ? ((volatile s32 *)UNCACHED(res))[0] : -1;
+}
+
+/* FILEIO's functions that take a path only */
+#define FIO_REMOVE 6
+#define FIO_DOPEN 9
+#define FIO_DCLOSE 10
+static s32 fio_path(int fno, const char *path) {
+  u32 i = 0;
+  for (; path[i] && i < sizeof arg.path - 1; i++)
+    arg.path[i] = path[i];
+  arg.path[i] = 0;
+  return fio_call(fno, sizeof arg.path);
+}
+
+/* ---- the IOP's memory ------------------------------------------------------ */
+
+static u8 bounce[128] ALIGNED;
+
+/* n (at most 64) bytes of IOP memory at a */
+static int iop_read(u32 a, void *dst, u32 n) {
+  static struct client c;
+  u32 base = a & ~15u;
+  flush_cache(0);
+  dcache_invalidate(bounce, sizeof bounce);
+  rpc_send(&c, CMD_RPC_RDATA, base, 0, 0, bounce, (a - base + n + 15) & ~15u);
+  if (!c.done)
+    return -1;
+  const volatile u8 *b = UNCACHED(bounce);
+  for (u32 i = 0; i < n; i++)
+    ((u8 *)dst)[i] = b[a - base + i];
+  return 0;
+}
+static u32 iop_word(u32 a) {
+  u32 v;
+  return iop_read(a, &v, 4) < 0 ? 0 : v;
+}
+/* n bytes from src (an ALIGNED buffer), to a, all multiples of 16 */
+static void iop_write(u32 a, const void *src, u32 n) {
+  struct {
+    u32 src, dest;
+    s32 size, attr;
+  } t = {PHYS(src), a, (s32)n, 0};
+  flush_cache(0);
+  __asm__ volatile("sync.l");
+  u32 id;
+  while (!(id = sif_set_dma(&t, 1)))
+    ;
+  while (sif_dma_stat(id) >= 0)
+    ;
+}
+static int iop_write_word(u32 a, u32 v) {
+  static u32 blk[4] ALIGNED;
+  if (iop_read(a & ~15u, blk, 16) < 0)
+    return -1;
+  blk[(a & 15) / 4] = v;
+  iop_write(a & ~15u, blk, 16);
+  return 0;
+}
+
+/* ---- the IOP's FILEIO ------------------------------------------------------ */
+
+struct module {
+  u32 next, name;
+  u16 version, flags, id, unused;
+  u32 entry, gp, text_start, text_size, data_size, bss_size;
+};
+
+#define JAL(a) (0x0c000000u | (0x3ffffffu & ((a) >> 2)))
+#define J(a) (0x08000000u | (0x3ffffffu & ((a) >> 2)))
+
+/* rom0:FILEIO 1.1: remove goes on into mkdir, and getstat and dread call
+   sceSifSetDma with interrupts on (maxsdk's mx_iop_patch_fileio, ps2sdk's
+   sbv). At .text + 0x738 fio_remove, + 0xce8 the end of the RPC handler,
+   + 0x108c CpuSuspendIntr, + 0x1094 CpuResumeIntr, + 0x10c0 sceSifSetDma. */
+static void patch_fileio(void) {
+  static const u32 code[20] = {
+      0x0c0001ce, /* jal fio_remove */
+      0x00000000, /* nop */
+      0x0800033a, /* j the end of the handler */
+      0x00000000, /* nop */
+      0x27bdfff0, /* addiu sp, sp, -16 */
+      0xafbf0000, /* sw ra, 0(sp) */
+      0xafa40004, /* sw a0, 4(sp) */
+      0xafa50008, /* sw a1, 8(sp) */
+      0x0c000423, /* jal CpuSuspendIntr */
+      0x27a4000c, /* addiu a0, sp, 12 */
+      0x8fa40004, /* lw a0, 4(sp) */
+      0x0c000430, /* jal sceSifSetDma */
+      0x8fa50008, /* lw a1, 8(sp) */
+      0x8fa4000c, /* lw a0, 12(sp) */
+      0x0c000425, /* jal CpuResumeIntr */
+      0xafa20004, /* sw v0, 4(sp) */
+      0x8fbf0000, /* lw ra, 0(sp) */
+      0x8fa20004, /* lw v0, 4(sp) */
+      0x03e00008, /* jr ra */
+      0x27bd0010, /* addiu sp, sp, 16 */
+  };
+  static u32 stub[20] ALIGNED;
+  static struct client heap;
+  struct module m;
+  char name[16];
+  u32 a = 0x800; /* LOADCORE's list of modules */
+  for (int k = 0;; k++, a = m.next) {
+    if (!a || k == 256 || iop_read(a, &m, sizeof m) < 0)
+      return;
+    if (m.name && iop_read(m.name, name, 15) == 0) {
+      static const char want[15] = "FILEIO_service";
+      int i = 0;
+      while (i < 15 && name[i] == want[i])
+        i++;
+      if (i == 15)
+        break;
+    }
+  }
+  u32 t = m.text_start;
+  if (m.version != 0x101 || iop_word(t + 0x9cc) != JAL(t + 0x10c0) ||
+      iop_word(t + 0xa58) != JAL(t + 0x10c0) || iop_word(t + 0xbb8) >> 26 != 3 ||
+      bind(&heap, SID_HEAP, 1000) < 0)
+    return; /* patched already, or not the code the patch is for */
+  arg.w[0] = sizeof stub;
+  u32 p = (u32)call(&heap, 1, &arg, 16);
+  if (!p || p == ~0u)
+    return;
+  for (int i = 0; i < 20; i++)
+    stub[i] = code[i] + (i == 0 || i == 2 || i == 8 || i == 11 || i == 14 ? t >> 2 : 0);
+  iop_write(p, stub, sizeof stub);
+  iop_write_word(t + 0xbb8, J(p));
+  iop_write_word(t + 0x9cc, JAL(p + 16));
+  iop_write_word(t + 0xa58, JAL(p + 16));
+  say("mxboot: FILEIO patched\n");
+}
+
+/* ---- the IOP reset ---------------------------------------------------------- */
+
+static int load_module(const char *path) {
+  static struct client lf;
+  static struct {
+    s32 len, modres;
+    char path[252], args[252];
+  } a ALIGNED;
+  if (bind(&lf, SID_LOADFILE, 10000) < 0)
+    return -1;
+  for (u32 i = 0; path[i]; i++)
+    a.path[i] = path[i], a.path[i + 1] = 0;
+  return call(&lf, 0, &a, sizeof a);
+}
+
+/* The IOP as it comes from its ROM, with the memory card drivers */
+static int iop_reset(void) {
+  static struct {
+    u32 size, dest, cid, opt;
+    s32 arglen, mode;
+    char arg[80];
+  } p __attribute__((aligned(64))) = {.size = 104, .cid = 0x80000003u};
+  struct {
+    u32 src, dest;
+    s32 size, attr;
+  } t = {PHYS(&p), (u32)sif_get_reg(SYSREG_SUBADDR), 104, 0x44};
+  sif_stop_dma();
+  sif_set_reg(4, 0x40000); /* SMFLAG: BOOTEND */
+  flush_cache(0);
+  if (!sif_set_dma(&t, 1))
+    return -1;
+  sif_set_reg(4, 0x10000); /* SIFINIT */
+  sif_set_reg(4, 0x20000); /* CMDINIT */
+  sif_set_reg(SYSREG_RPCINIT, 0);
+  sif_set_reg(SYSREG_SUBADDR, 0);
+  remove_dmac_handler(5, sif_id);
+  sif_dead = 0;
+  sreg0 = 0;
+  for (u32 t0 = ticks; !(sif_get_reg(4) & 0x40000); nap())
+    if (ticks - t0 > TICKS_MS(10000))
+      return -1;
+  if (sif_init() < 0 || load_module("rom0:SIO2MAN") < 0 || load_module("rom0:MCMAN") < 0 ||
+      load_module("rom0:MCSERV") < 0)
+    return -1;
+  return bind(&fio, SID_FILEIO, 10000);
+}
+
+/* ---- the card --------------------------------------------------------------- */
 
 static char slots[2] = {'0', '1'};
-static int nslots = 2;
 
-/* "mcN:" + rest into out (room bytes) */
-static void card_path(char *out, u32 room, char slot, const char *rest) {
-  u32 n = 0;
-  const char *pre = "mc0:/";
-  for (; pre[n] && n < room - 1; n++)
-    out[n] = pre[n];
+/* "mcN:/" + rest */
+static void card_path(char *out, char slot, const char *rest) {
+  memcpy(out, "mc0:/", 5);
   out[2] = slot;
-  for (u32 i = 0; rest[i] && n < room - 1; i++)
-    out[n++] = rest[i];
-  out[n] = 0;
+  for (out += 5; (*out++ = *rest++);)
+    ;
 }
 
-/* Read the file at path whole into buf (room bytes, 0-terminated): its size,
-   < 0 if it is not there. */
+/* The file at path into buf (room bytes, 0-terminated): its size, < 0 if it
+   is not there. */
 static int read_small(const char *path, char *buf, u32 room) {
-  int fd = mx_fio_open(path, MX_FIO_RDONLY);
+  int fd = fio_open(path);
   if (fd < 0)
     return -1;
-  int n = mx_fio_read(fd, buf, room - 1);
-  mx_fio_close(fd);
-  if (n < 0)
-    return -1;
-  buf[n] = 0;
+  int n = fio_read(fd, buf, room - 1);
+  fio_close(fd);
+  if (n >= 0)
+    buf[n] = 0;
   return n;
 }
 
@@ -103,20 +274,21 @@ static int read_small(const char *path, char *buf, u32 room) {
 static int cards_readable(void) {
   char root[8];
   for (int t = 0; t < 10; t++) {
-    for (int s = 0; s < nslots; s++) {
-      card_path(root, sizeof root, slots[s], "");
-      int fd = mx_fio_dopen(root);
+    for (int s = 0; s < 2; s++) {
+      card_path(root, slots[s], "");
+      int fd = fio_path(FIO_DOPEN, root);
       if (fd >= 0) {
-        mx_fio_dclose(fd);
+        arg.w[0] = fd;
+        fio_call(FIO_DCLOSE, 16);
         return 1;
       }
     }
-    mx_sleep_us(100000);
+    sleep_ms(100);
   }
   return 0;
 }
 
-/* ---- config -------------------------------------------------------------- */
+/* ---- config ----------------------------------------------------------------- */
 
 /* The ELF path of a config's text, "mc?:" made "mcN:"; 0 if it names none. */
 static int cfg_elf(char *text, char slot, char *path, u32 room) {
@@ -146,157 +318,65 @@ static int cfg_elf(char *text, char slot, char *path, u32 room) {
   return 0;
 }
 
-/* ---- the ELF ------------------------------------------------------------- */
-
-struct ehdr {
-  u8 ident[16];
-  u16 type, machine;
-  u32 version, entry, phoff, shoff, flags;
-  u16 ehsize, phentsize, phnum, shentsize, shnum, shstrndx;
-};
-struct phdr {
-  u32 type, offset, vaddr, paddr, filesz, memsz, flags, align;
-};
-#define PT_LOAD 1
-#define MAX_PHDRS 16
-
-/* Load the ELF at path and start it with ExecPS2. Returns only when it is
-   not there or not one to load (memory is changed only when every segment
-   fits). A test without "exec" ends after the checks, with status 0. */
-static void run_elf(const char *path) {
-  static struct ehdr eh;
-  static struct phdr ph[MAX_PHDRS];
-  int fd = mx_fio_open(path, MX_FIO_RDONLY);
-  if (fd < 0) {
-    mx_printf("mxboot: %s: not there\n", path);
-    return;
-  }
-  const char *why = 0;
-  u32 top = (u32)(uintptr_t)__text_start;
-  if (mx_fio_read(fd, &eh, sizeof eh) != sizeof eh || eh.ident[0] != 0x7f ||
-      eh.ident[1] != 'E' || eh.ident[2] != 'L' || eh.ident[3] != 'F' || eh.machine != 8)
-    why = "not a MIPS ELF";
-  else if (eh.phentsize != sizeof(struct phdr) || eh.phnum == 0 || eh.phnum > MAX_PHDRS ||
-           mx_fio_lseek(fd, (s32)eh.phoff, MX_FIO_SEEK_SET) != (int)eh.phoff ||
-           mx_fio_read(fd, ph, eh.phnum * sizeof(struct phdr)) != (int)(eh.phnum * sizeof(struct phdr)))
-    why = "cannot read its program headers";
-  for (u32 i = 0; !why && i < eh.phnum; i++) {
-    const struct phdr *p = &ph[i];
-    if (p->type != PT_LOAD || p->memsz == 0)
-      continue;
-    if (p->filesz > p->memsz || p->vaddr < LOAD_LOW || p->vaddr + p->memsz > top ||
-        p->vaddr + p->memsz < p->vaddr)
-      why = "a segment is outside 0x82000 up to mxboot";
-  }
-  if (!why && test && !test_exec) {
-    mx_fio_close(fd);
-    mx_printf("mxboot: would start %s, entry %08x (a test: not loaded)\n", path, eh.entry);
-    mx_exit(0);
-  }
-  for (u32 i = 0; !why && i < eh.phnum; i++) {
-    const struct phdr *p = &ph[i];
-    if (p->type != PT_LOAD || p->memsz == 0)
-      continue;
-    u8 *d = (u8 *)(uintptr_t)p->vaddr;
-    if (p->filesz && (mx_fio_lseek(fd, (s32)p->offset, MX_FIO_SEEK_SET) != (int)p->offset ||
-                      mx_fio_read(fd, d, p->filesz) != (int)p->filesz))
-      why = "cannot read a segment";
-    else
-      memset(d + p->filesz, 0, p->memsz - p->filesz);
-  }
-  mx_fio_close(fd);
-  if (why) {
-    mx_printf("mxboot: %s: %s\n", path, why);
-    return;
-  }
-  mx_printf("mxboot: start %s\n", path);
-  mx_debug_flush();
-  mx_bios_flush_cache(0);
-  mx_bios_flush_cache(2);
-  static char argv0[128];
-  for (u32 i = 0; i < sizeof argv0 - 1 && path[i]; i++)
-    argv0[i] = path[i];
-  char *argv[1] = {argv0};
-  mx_sif_exit();
-  mx_bios_exec_ps2((void *)(uintptr_t)eh.entry, 0, 1, argv);
-}
-
-/* ---- the drive ----------------------------------------------------------- */
+/* ---- the drive -------------------------------------------------------------- */
 
 /* Unlock the CD/DVD drive for discs (what the ROM's browser does before it
    boots anything): CDVDFSV's S-command 0x1E with ROMVER's version and
    region, e.g. "0160HC" = 1, 60, 'H', 'C'. Early models do not have it:
    the result does not matter. */
-#define CDVD_SCMD_SID 0x80000593u
-#define CDVD_BOOT_CERTIFY 0x1E
 static void boot_certify(void) {
-  static struct mx_sif_client c;
-  static u8 send[16] MX_DMA_LINES;
-  static s32 recv[4] MX_DMA_LINES;
-  char rv[16];
-  if (read_small("rom0:ROMVER", rv, sizeof rv) < 6 || mx_sif_bind_tries(&c, CDVD_SCMD_SID, 50) < 0 ||
-      !c.server)
+  static struct client c;
+  static u8 send[16] ALIGNED;
+  static char rv[16] ALIGNED;
+  if (read_small("rom0:ROMVER", rv, sizeof rv) < 6 || bind(&c, SID_CDVD_SCMD, 500) < 0)
     return;
   send[0] = (u8)((rv[0] - '0') * 10 + (rv[1] - '0'));
   send[1] = (u8)((rv[2] - '0') * 10 + (rv[3] - '0'));
   send[2] = (u8)rv[4];
   send[3] = (u8)rv[5];
-  mx_sif_call(&c, CDVD_BOOT_CERTIFY, send, 16, (void *)MX_UNCACHED(recv), 4);
+  call(&c, 0x1E, send, 16);
 }
 
-/* ---- main ---------------------------------------------------------------- */
-
-static int slot_of(const char *s) {
-  return s && s[0] == 'm' && s[1] == 'c' && (s[2] == '0' || s[2] == '1') && s[3] == ':' ? s[2] : 0;
-}
+/* ---- main ------------------------------------------------------------------- */
 
 int main(int argc, char **argv) {
-  int slot = argc > 1 ? slot_of(argv[1]) : 0;
-  if (slot) {
-    slots[0] = (char)slot; /* a test: that card only */
-    nslots = 1;
-    test = 1;
-    test_exec = argc > 2 && !strcmp(argv[2], "exec");
-  } else if (argc > 0 && (slot = slot_of(argv[0]))) {
-    slots[0] = (char)slot;
-    slots[1] = slot == '0' ? '1' : '0';
-  }
-
-  if (mx_sif_init() < 0 || !cards_readable()) {
-    if (mx_iop_reset("") < 0 || mx_iop_load_module("rom0:SIO2MAN") < 0 ||
-        mx_iop_load_module("rom0:MCMAN") < 0 || mx_iop_load_module("rom0:MCSERV") < 0 ||
-        !cards_readable())
-      fail(FAIL_NO_CARD, "no memory card can be read");
+  static char text[512] ALIGNED, again[64] ALIGNED, path[256], cfg[64];
+  if (argc > 0 && argv[0][0] == 'm' && argv[0][1] == 'c' && argv[0][2] == '1')
+    slots[0] = '1', slots[1] = '0';
+  time_init();
+  if (sif_init() < 0 || bind(&fio, SID_FILEIO, 3000) < 0 || !cards_readable()) {
+    say("mxboot: IOP reset\n");
+    if (iop_reset() < 0 || !cards_readable()) {
+      say("mxboot: no memory card can be read\n");
+      fail(FAIL_NO_CARD);
+    }
   }
   /* the ROM's FILEIO: remove goes on into mkdir without this */
-  mx_iop_patch_fileio();
+  patch_fileio();
   boot_certify();
 
-  static char text[512], path[256], cfg[64];
   int any_cfg = 0;
-  for (int s = 0; s < nslots; s++) {
-    card_path(cfg, sizeof cfg, slots[s], CFG_ONCE);
-    if (read_small(cfg, text, sizeof text) >= 0) {
+  for (int s = 0; s < 2; s++)
+    for (int once = 1; once >= 0; once--) {
+      card_path(cfg, slots[s], once ? CFG_ONCE : CFG_BOOT);
+      if (read_small(cfg, text, sizeof text) < 0)
+        continue;
       any_cfg = 1;
-      /* gone before its ELF runs, or it does not run: a hang must not
+      /* once: gone before its ELF runs, or it does not run: a hang must not
          come back at the next boot */
-      int ok = mx_fio_remove(cfg) >= 0 && read_small(cfg, path, sizeof path) < 0;
-      if (!ok)
-        mx_printf("mxboot: %s: cannot remove it, not started\n", cfg);
-      else if (cfg_elf(text, slots[s], path, sizeof path))
-        run_elf(path);
-      else
-        mx_printf("mxboot: %s: names no ELF\n", cfg);
+      if (once && (fio_path(FIO_REMOVE, cfg) < 0 || read_small(cfg, again, sizeof again) >= 0)) {
+        say("mxboot: cannot remove BOOTONCE.CFG, not started\n");
+        continue;
+      }
+      if (cfg_elf(text, slots[s], path, sizeof path)) {
+        say("mxboot: start ");
+        say(path);
+        say("\n");
+        run(path);
+        say("mxboot: not started\n");
+      }
     }
-    card_path(cfg, sizeof cfg, slots[s], CFG_BOOT);
-    if (read_small(cfg, text, sizeof text) >= 0) {
-      any_cfg = 1;
-      if (cfg_elf(text, slots[s], path, sizeof path))
-        run_elf(path);
-      else
-        mx_printf("mxboot: %s: names no ELF\n", cfg);
-    }
-  }
-  fail(any_cfg ? FAIL_NO_ELF : FAIL_NO_CFG, any_cfg ? "no ELF could be started" : "no " CFG_BOOT);
+  say(any_cfg ? "mxboot: no ELF could be started\n" : "mxboot: no " CFG_BOOT "\n");
+  fail(any_cfg ? FAIL_NO_ELF : FAIL_NO_CFG);
   return 0;
 }

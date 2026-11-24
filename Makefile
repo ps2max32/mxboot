@@ -4,8 +4,8 @@
 #                     MXBOOT.XLF          phase 1 (kelf/): the system update, a KELF to
 #                                         be bound to a card; starts MXBOOT/MXBOOT.ELF
 #                     MXBOOT.ELF          phase 2 (boot/): the configs, the one-shot,
-#                                         the ELF they name (for tests: run it from
-#                                         mxlink with "mc1:" as argument)
+#                                         the ELF they name (DEBUG=1: it says what
+#                                         it does, on the EE's serial port)
 #                     mxboot-install.elf  the installer (see README.md)
 #                     mxboot-install-mxos.elf  the same as an MXOS program (no update)
 #                     SECRMAN.IMG         the IOPRP image with the open SECRMAN
@@ -31,7 +31,7 @@ PS2KEYS  ?= $(PS2MAX)/PS2KEYS.dat
 MAXSDK_OUT = $(OUT)/maxsdk
 export EXTRA_CFLAGS = -Os -ffunction-sections -fdata-sections
 
-# started by the BIOS: standalone ELFs (libmx)
+# the installer started by the BIOS or a legacy loader: a standalone ELF (libmx)
 MX_TARGET ?= standalone
 include $(PS2MAX)/libs/maxsdk/mk/maxsdk.mk
 
@@ -39,8 +39,7 @@ include $(PS2MAX)/libs/maxsdk/mk/maxsdk.mk
 # (mxlink at 0x88000, programs from 0x100000)
 BOOT_LDFLAGS = --defsym=__mx_base=0x1FC0000 --defsym=__mx_top=0x2000000 \
                --defsym=__mx_stack_size=0x4000
-# phase 1: 64 KiB below phase 2, its stack included; no maxsdk runtime, only
-# maxsdk's link script
+# phase 1: 64 KiB below phase 2, its stack included
 KELF_LDFLAGS = --defsym=__mx_base=0x1F80000 --defsym=__mx_top=0x1F90000 \
                --defsym=__mx_stack_size=0x1000
 
@@ -53,20 +52,24 @@ $(OUT)/obj/%.o: %.c $(MX_HDRS) $(wildcard install/*.h)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(OUT)/mxboot-full.elf: $(OUT)/obj/boot/mxboot.o $(MX_LIB) $(MX_CRT0)
-	$(call link,$@,$(BOOT_LDFLAGS) $(MX_CRT0) $(OUT)/obj/boot/mxboot.o $(MX_LIB))
-
 $(OUT)/MXBOOT.ELF: $(OUT)/mxboot-full.elf
-	$(LLVM)/llvm-strip -o $@ $<
+	$(LLVM)/llvm-objcopy --strip-sections $< $@
 
-$(OUT)/obj/kelf/%.o: kelf/%.c
+# both phases: no library, no header or link script of another project
+PHASE_CFLAGS = -std=gnu11 -Oz -Wall -Wextra -ffreestanding -fno-common -G0 --target=mips64el \
+               -mcpu=r5900 -mabi=n32 -fno-pic -mno-abicalls -fomit-frame-pointer \
+               -ffunction-sections -fdata-sections $(if $(DEBUG),-DDEBUG)
+PHASE_LINK = $(LLVM)/ld.lld -m elf32ltsmipn32 -Tcommon/boot.ld -z max-page-size=128 --gc-sections
+$(OUT)/obj/phase/%.o: %.c common/rom.h Makefile
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Oz -c $< -o $@
-$(OUT)/obj/kelf/start.o: kelf/start.S
+	$(CC) $(PHASE_CFLAGS) -c $< -o $@
+$(OUT)/obj/phase/%.o: %.S Makefile
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
-$(OUT)/mxboot-kelf-full.elf: $(OUT)/obj/kelf/start.o $(OUT)/obj/kelf/kelf.o
-	$(call link,$@,$(KELF_LDFLAGS) $^)
+	$(CC) $(PHASE_CFLAGS) -c $< -o $@
+$(OUT)/mxboot-full.elf: $(OUT)/obj/phase/common/start.o $(OUT)/obj/phase/boot/mxboot.o common/boot.ld
+	$(PHASE_LINK) $(BOOT_LDFLAGS) -Map $(@:.elf=.map) -o $@ $(filter %.o,$^)
+$(OUT)/mxboot-kelf-full.elf: $(OUT)/obj/phase/common/start.o $(OUT)/obj/phase/kelf/kelf.o common/boot.ld
+	$(PHASE_LINK) $(KELF_LDFLAGS) -Map $(@:.elf=.map) -o $@ $(filter %.o,$^)
 # the ROM loads it by its program header: no section headers
 $(OUT)/mxboot-kelf.elf: $(OUT)/mxboot-kelf-full.elf
 	$(LLVM)/llvm-objcopy --strip-sections $< $@

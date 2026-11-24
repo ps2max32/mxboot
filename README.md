@@ -79,17 +79,16 @@ make programs   # all but MXBOOT.XLF: no keys needed
   `PS2KEYS=<file>`, default `PS2KEYS.dat` in the ps2max directory. A file of
   bare `KEY=value` lines is fine; the build gives kelftool a copy with a
   `[default]` section, in `build/` (mode 600).
-- `MXBOOT.ELF`: phase 2. For tests, run it from the kernel with the card as
-  argument (`mc1:`): it reads that card only (the one-shot config is
-  removed as at a boot), checks the ELF and ends with a status instead of
-  starting it or showing a colour (0 the ELF would start, 2 no card, 3 no
-  config, 4 no ELF). With `exec` after the card it starts the ELF too: only
-  from `mxkernel-high.elf`, as an ELF for 0x88000 (the kernel) would overwrite
-  the kernel that runs it.
-- `mxboot-kelf.elf` run from the kernel tries both phases together: it starts
-  phase 2 from the card, which starts its config's ELF. With a one-shot
-  naming a program at 0x100000 (not the kernel, whose code the kernel keeps
-  read-only) the program's output comes back to the host.
+- `MXBOOT.ELF`: phase 2. `make DEBUG=1` builds one that says what it does on the
+  EE's serial port (PCSX2's console). It starts an ELF below its own memory
+  (0x1FC0000), so a phase 2 to try from the one-shot is linked lower.
+- `mxboot-kelf.elf` started by phase 2 (a one-shot naming it) tries both phases
+  together: it starts phase 2 from the card.
+
+Both phases are freestanding: `common/` has the BIOS calls, SIF, FILEIO and the
+ELF loader they share, their entry and link script. They use no library,
+header or link script of another project.
+
 - `mxboot-install.elf`: the installer, a standalone ELF (all commands; `update`
   needs it).
 - `mxboot-install-mxos.elf`: the same as an MXOS program, which the mx kernel
