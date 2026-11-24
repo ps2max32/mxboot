@@ -155,7 +155,16 @@ mxboot-install.elf copydir host:MXOS mc0:/MXOS      # the kernel's files
 mxboot-install.elf copy host:MXKERNEL.ELF mc0:/MXOS/MXKERNEL.ELF
 mxboot-install.elf boot mc0: 'mc?:/MXOS/MXKERNEL.ELF'
 mxboot-install.elf update mc0: host:MXBOOT.XLF host:MXBOOT.ELF
+for d in MXBOOT BIEXEC-SYSTEM BAEXEC-SYSTEM BEEXEC-SYSTEM BCEXEC-SYSTEM; do
+  mxboot-install-mxos.elf copy host:icon/$d/icon.sys mc0:/$d/icon.sys
+  mxboot-install-mxos.elf copy host:icon/$d/MXBOOT.ICN mc0:/$d/MXBOOT.ICN
+done
 ```
+
+The loop gives the folders their icons in the PS2's card browser (`icon/`,
+made by apps/mxos's `tools/mx-icon.py`): MX on a plinth with BOOT, and below
+it MAIN or the update's region. `remove` removes those icons too. `MXOS/`
+gets its own from apps/mxos.
 
 Write `MXOS/` before `update`: the kernel reads its IOP modules from the card
 when it resets the IOP after `update`.

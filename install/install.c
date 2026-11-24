@@ -453,6 +453,15 @@ static int remove_update(void) {
       mx_printf("mxboot-install: remove %s: %s\n", path, mx_fio_remove(path) < 0 ? "failed" : "done");
   }
   for (u32 i = 0; i < NDIRS; i++) {
+    /* the folder's icon for the card browser (icon/, README) */
+    static const char *const icon[] = {"icon.sys", "MXBOOT.ICN"};
+    for (u32 k = 0; k < 2; k++) {
+      char f[80];
+      mx_snprintf(f, sizeof f, "%s/%s", dirs[i], icon[k]);
+      card(path, sizeof path, f);
+      if (exists(path))
+        mx_fio_remove(path);
+    }
     card(path, sizeof path, dirs[i]);
     int fd = mx_fio_dopen(path);
     if (fd < 0)
