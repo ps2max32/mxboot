@@ -321,20 +321,24 @@ static int cfg_elf(char *text, char slot, char *path, u32 room) {
 /* ---- the drive -------------------------------------------------------------- */
 
 /* Unlock the CD/DVD drive for discs (what the ROM's browser does before it
-   boots anything): CDVDFSV's S-command 0x1E with ROMVER's version and
-   region, e.g. "0160HC" = 1, 60, 'H', 'C'. Early models do not have it:
-   the result does not matter. */
+   boots anything): S-command 0x1A with ROMVER's version and region, e.g.
+   "0160HC" = 1, 60, 'H', 'C'. Without it the drive refuses disc reads.
+   Sent through CDVDFSV's sceCdApplySCmd (0x0B), which every CDVDFSV has:
+   its boot certify call (0x1E) left the drive locked. Early models do not
+   have the command: the result does not matter. */
 static void boot_certify(void) {
   static struct client c;
-  static u8 send[16] ALIGNED;
+  static u8 send[20] ALIGNED; /* u8 command, u8 0, u16 size, u8 data[16] */
   static char rv[16] ALIGNED;
   if (read_small("rom0:ROMVER", rv, sizeof rv) < 6 || bind(&c, SID_CDVD_SCMD, 500) < 0)
     return;
-  send[0] = (u8)((rv[0] - '0') * 10 + (rv[1] - '0'));
-  send[1] = (u8)((rv[2] - '0') * 10 + (rv[3] - '0'));
-  send[2] = (u8)rv[4];
-  send[3] = (u8)rv[5];
-  call(&c, 0x1E, send, 16);
+  send[0] = 0x1A;
+  send[2] = 4;
+  send[4] = (u8)((rv[0] - '0') * 10 + (rv[1] - '0'));
+  send[5] = (u8)((rv[2] - '0') * 10 + (rv[3] - '0'));
+  send[6] = (u8)rv[4];
+  send[7] = (u8)rv[5];
+  call(&c, 0x0B, send, 20);
 }
 
 /* ---- main ------------------------------------------------------------------- */
