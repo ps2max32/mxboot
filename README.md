@@ -62,6 +62,11 @@ Asia), `BEEXEC-SYSTEM` (Europe), `BCEXEC-SYSTEM` (China), with the file
 names the early ROMs look for (`osd120.elf`, `osd130.elf`) and `osdmain.elf`.
 One card boots on any of them.
 
+An MMCE works as the card too: mxboot installed on an SD2PSX's boot card
+(the card it shows at power-on) boots from slot 1 or 2. The SD2PSX needs the
+console's MagicGate CIV (`civ.bin` on its SD card, the user's own, never
+shipped with it) for the ROM to start the system update.
+
 Not yet: the first Japanese models (SCPH-10000, SCPH-15000: ROM v1.00 and
 v1.01) need a kernel patch before the update, and the PSX (DESR) a KELF of
 its own type.

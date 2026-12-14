@@ -71,17 +71,19 @@ static void dcache_invalidate(void *p, u32 n) {
 #ifdef ROM_FULL
 /* ---- time ------------------------------------------------------------------ */
 
-/* Timer 2 (BUSCLK/256) interrupts every 10 ms: waits sleep on the semaphore
-   and look at `ticks`, so an IOP that does not answer is given up. */
-#define T2(r) R32(0x10001000u + (r))
-#define TICKS_MS(ms) ((ms) / 10)
+/* The vertical blank (INTC VBON, 50 or 60 a second) is the tick: waits sleep
+   on the semaphore and look at `ticks`, so an IOP that does not answer is
+   given up. Not an EE timer: started from the system update after a slow
+   card (an MMCE), the timers' registers cannot be written (the write never
+   returns), only read. A tick is 16.7 or 20 ms: TICKS_MS counts 16. */
+#define INTC_VBON 2
+#define TICKS_MS(ms) ((ms) / 16)
 static volatile u32 ticks;
 static volatile int waiting;
 static int sema = -1, tick_id;
 
 static int tick(int cause, void *arg, void *addr) {
   (void)cause, (void)arg, (void)addr;
-  T2(0x10) |= 1u << 10; /* EQUF, cleared by writing 1 */
   ticks++;
   if (waiting)
     isignal_sema(sema);
@@ -91,18 +93,12 @@ static int tick(int cause, void *arg, void *addr) {
 static void time_init(void) {
   static const s32 sema_param[6] = {0, 0x7fff, 0, 0, 0, 0};
   sema = create_sema((void *)sema_param);
-  T2(0x10) = 0;
-  T2(0) = 0;
-  T2(0x20) = 147456000 / 256 / 100;
-  tick_id = add_intc_handler(11, tick, 0, 0);
-  enable_intc(11);
-  /* /256, zero return, on, interrupt at the compare value; old flags cleared */
-  T2(0x10) = 2 | 1u << 6 | 1u << 7 | 1u << 8 | 1u << 10 | 1u << 11;
+  tick_id = add_intc_handler(INTC_VBON, tick, 0, 0);
+  enable_intc(INTC_VBON);
 }
 static void time_exit(void) {
-  T2(0x10) = 0;
-  disable_intc(11);
-  remove_intc_handler(11, tick_id);
+  disable_intc(INTC_VBON);
+  remove_intc_handler(INTC_VBON, tick_id);
 }
 /* one wait: until a tick or an answer */
 static void nap(void) {
